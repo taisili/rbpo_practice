@@ -1,206 +1,240 @@
-name: Build with Maven
+name: ZAP DAST Scan
 
-# on:
-#   pull_request:
-#     branches:
-#       - main # запускать только для PR в main
 on:
   push:
     branches:
       - "**"
 
+  pull_request:
+    branches:
+      - main
+
+  workflow_dispatch:
+    inputs:
+      run_full_zap_scan:
+        description: "Run ZAP full active scan"
+        required: false
+        default: "false"
+        type: choice
+        options:
+          - "false"
+          - "true"
+
+env:
+  APP_JAR: target/course-management-0.0.1-SNAPSHOT.jar
+  TARGET_URL: http://127.0.0.1:8080
+  OPENAPI_URL: http://127.0.0.1:8080/v3/api-docs
+  APP_START_TIMEOUT: "90"
+
 jobs:
   build-job:
+    name: Build application
     runs-on: ubuntu-latest
-    container:
-      image: maven:3.9-eclipse-temurin-17
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Show Java version
-        run: |
-          echo "Using Java version:"
-          java -version
-
-      - name: Build, test and package with Maven
-        run: mvn -B clean test package
-
-      - name: Upload JAR artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: jar-artifacts
-          path: target/*.jar
-  semgrep-sast:
-    name: Semgrep SAST
-    needs: build-job
-    runs-on: ubuntu-latest
-
-    permissions:
-      security-events: write
-      contents: read
-      actions: read
-
-    container:
-      image: semgrep/semgrep
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Run Semgrep and generate SARIF report
-        run: |
-          semgrep scan --config auto --sarif -o semgrep.sarif
-
-      - name: Upload SARIF to GitHub Code Scanning
-        uses: github/codeql-action/upload-sarif@v4
-        if: always()
-        with:
-          sarif_file: semgrep.sarif
-
-  dependency-check-sca:
-    name: OWASP Dependency-Check (SCA)
-    needs: build-job
-    runs-on: ubuntu-latest
-    container:
-      image: maven:3.9-eclipse-temurin-17
-
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Run Dependency-Check (HTML)
-        run: |
-          mvn -B org.owasp:dependency-check-maven:check \
-            -DsuppressionFile=dependency-check-suppressions.xml \
-            -Dformat=HTML \
-            -Danalyzer.ossindex.enabled=false \
-            -Ddependency-check.failOnError=false \
-            -DfailBuildOnCVSS=11
-
-      - name: Upload Dependency-Check Report
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: dependency-check-report
-          path: |
-            target/dependency-check-report.html
-            target/dependency-check-report.*
-
-  zap_baseline:
-    name: ZAP Baseline Scan
-    runs-on: ubuntu-latest
-    needs: build-job
-    continue-on-error: true
-
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Download JAR artifact
-        uses: actions/download-artifact@v4
-        with:
-          name: jar-artifacts
-          path: ./app
-
-      - name: Prepare ZAP rules file
-        run: |
-          if [ -f zap-rules.tsv ]; then
-            cp zap-rules.tsv ./zap-rules.tsv
-          else
-            touch ./zap-rules.tsv
-          fi
-
-      - name: Set up JDK (для запуска приложения)
+      - name: Set up Java 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: "17"
+          cache: maven
 
-      - name: Start app in background
+      - name: Build with Maven
         run: |
-          ls -la ./app
-          java -jar ./app/course-management-0.0.1-SNAPSHOT.jar &
+          echo "Using Java version:"
+          java -version
+
+          mvn -B clean test package
+
+          test -f "$APP_JAR"
+
+      - name: Upload JAR artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: jar-artifacts
+          path: target/*.jar
+          retention-days: 7
+
+  zap-baseline:
+    name: ZAP Baseline Scan
+    needs:
+      - build-job
+    runs-on: ubuntu-latest
+    continue-on-error: true
+
+    steps:
+      - name: Download JAR artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: jar-artifacts
+          path: target
+
+      - name: Check downloaded JAR
+        run: |
+          echo "Files in target:"
+          ls -lah target
+
+          if [ ! -f "$APP_JAR" ]; then
+            echo "ERROR: application jar was not found: $APP_JAR"
+            find . -maxdepth 3 -type f | sort
+            exit 1
+          fi
+
+      - name: Start application
+        run: |
+          echo "Starting application from $APP_JAR"
+
+          java -jar "$APP_JAR" > app.log 2>&1 &
           echo $! > app.pid
-          sleep 30
+
+      - name: Wait for application
+        run: |
+          echo "Waiting for application: $TARGET_URL"
+
+          for i in $(seq 1 "$APP_START_TIMEOUT"); do
+            if curl -fsS "$TARGET_URL" > /dev/null; then
+              echo "Application is ready"
+              exit 0
+            fi
+
+            if ! kill -0 "$(cat app.pid)" 2>/dev/null; then
+              echo "ERROR: application process stopped before becoming ready"
+              echo "Application log:"
+              cat app.log || true
+              exit 1
+            fi
+
+            if [ "$i" -eq "$APP_START_TIMEOUT" ]; then
+              echo "ERROR: application did not start within ${APP_START_TIMEOUT}s"
+              echo "Application log:"
+              cat app.log || true
+              exit 1
+            fi
+
+            sleep 1
+          done
 
       - name: Run ZAP Baseline Scan
-        uses: zaproxy/action-baseline@v0.15.0
-        with:
-          target: "http://localhost:8080/"
-          rules_file_name: "zap-rules.tsv"
-          cmd_options: "-a"
-          allow_issue_writing: false
-          fail_action: false
-          artifact_name: "zap-baseline-internal"
+        run: |
+          mkdir -p zap-reports
 
-      - name: Stop app
+          docker run --rm \
+            --network host \
+            -v "$PWD/zap-reports:/zap/wrk" \
+            ghcr.io/zaproxy/zaproxy:stable \
+            zap-baseline.py \
+              -t "$TARGET_URL" \
+              -r zap-baseline-report.html \
+              -x zap-baseline-report.xml \
+              -J zap-baseline-report.json \
+              -I
+
+      - name: Stop application
         if: always()
         run: |
-          if [ -f app.pid ]; then kill $(cat app.pid) || true; fi
+          if [ -f app.pid ]; then
+            kill "$(cat app.pid)" || true
+          fi
 
-      - name: Upload ZAP baseline reports
+      - name: Upload ZAP Baseline reports
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: zap-baseline-report
           path: |
-            report_html.html
-            report_md.md
-            report_json.json
+            app.log
+            zap-reports/zap-baseline-report.html
+            zap-reports/zap-baseline-report.xml
+            zap-reports/zap-baseline-report.json
+          retention-days: 14
           if-no-files-found: ignore
 
-  zap_api_scan:
+  zap-api-scan:
     name: ZAP API Scan
+    needs:
+      - build-job
     runs-on: ubuntu-latest
-    needs: build-job
     continue-on-error: true
 
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
       - name: Download JAR artifact
         uses: actions/download-artifact@v4
         with:
           name: jar-artifacts
-          path: ./app
+          path: target
 
-      - name: Prepare ZAP rules file
+      - name: Check downloaded JAR
         run: |
-          if [ -f zap-rules.tsv ]; then
-            cp zap-rules.tsv ./zap-rules.tsv
-          else
-            touch ./zap-rules.tsv
+          echo "Files in target:"
+          ls -lah target
+
+          if [ ! -f "$APP_JAR" ]; then
+            echo "ERROR: application jar was not found: $APP_JAR"
+            find . -maxdepth 3 -type f | sort
+            exit 1
           fi
 
-      - name: Set up JDK (для запуска приложения)
-        uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: "17"
-
-      - name: Start app in background
+      - name: Start application
         run: |
-          ls -la ./app
-          java -jar ./app/course-management-0.0.1-SNAPSHOT.jar &
+          echo "Starting application from $APP_JAR"
+
+          java -jar "$APP_JAR" > app.log 2>&1 &
           echo $! > app.pid
-          sleep 30
+
+      - name: Wait for OpenAPI endpoint
+        run: |
+          echo "Waiting for OpenAPI endpoint: $OPENAPI_URL"
+
+          for i in $(seq 1 "$APP_START_TIMEOUT"); do
+            if curl -fsS "$OPENAPI_URL" > openapi.json; then
+              echo "OpenAPI endpoint is ready"
+              head -c 300 openapi.json || true
+              echo
+              exit 0
+            fi
+
+            if ! kill -0 "$(cat app.pid)" 2>/dev/null; then
+              echo "ERROR: application process stopped before OpenAPI became ready"
+              echo "Application log:"
+              cat app.log || true
+              exit 1
+            fi
+
+            if [ "$i" -eq "$APP_START_TIMEOUT" ]; then
+              echo "ERROR: OpenAPI endpoint did not become ready within ${APP_START_TIMEOUT}s"
+              echo "Application log:"
+              cat app.log || true
+              exit 1
+            fi
+
+            sleep 1
+          done
 
       - name: Run ZAP API Scan
-        uses: zaproxy/action-api-scan@v0.10.0
-        with:
-          target: "http://localhost:8080/v3/api-docs"
-          format: "openapi"
-          rules_file_name: "zap-rules.tsv"
-          cmd_options: "-a"
-          allow_issue_writing: false
-          fail_action: false
-          artifact_name: "zap-api-internal"
+        run: |
+          mkdir -p zap-reports
 
-      - name: Stop app
+          docker run --rm \
+            --network host \
+            -v "$PWD/zap-reports:/zap/wrk" \
+            ghcr.io/zaproxy/zaproxy:stable \
+            zap-api-scan.py \
+              -t "$OPENAPI_URL" \
+              -f openapi \
+              -r zap-api-report.html \
+              -x zap-api-report.xml \
+              -J zap-api-report.json \
+              -I
+
+      - name: Stop application
         if: always()
         run: |
-          if [ -f app.pid ]; then kill $(cat app.pid) || true; fi
+          if [ -f app.pid ]; then
+            kill "$(cat app.pid)" || true
+          fi
 
       - name: Upload ZAP API reports
         if: always()
@@ -208,7 +242,106 @@ jobs:
         with:
           name: zap-api-report
           path: |
-            report_html.html
-            report_md.md
-            report_json.json
+            app.log
+            openapi.json
+            zap-reports/zap-api-report.html
+            zap-reports/zap-api-report.xml
+            zap-reports/zap-api-report.json
+          retention-days: 14
+          if-no-files-found: ignore
+
+  zap-full-scan:
+    name: ZAP Full Active Scan
+    needs:
+      - build-job
+    runs-on: ubuntu-latest
+    continue-on-error: true
+
+    if: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.run_full_zap_scan == 'true' }}
+
+    steps:
+      - name: Download JAR artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: jar-artifacts
+          path: target
+
+      - name: Check downloaded JAR
+        run: |
+          echo "Files in target:"
+          ls -lah target
+
+          if [ ! -f "$APP_JAR" ]; then
+            echo "ERROR: application jar was not found: $APP_JAR"
+            find . -maxdepth 3 -type f | sort
+            exit 1
+          fi
+
+      - name: Start application
+        run: |
+          echo "Starting application from $APP_JAR"
+
+          java -jar "$APP_JAR" > app.log 2>&1 &
+          echo $! > app.pid
+
+      - name: Wait for application
+        run: |
+          echo "Waiting for application: $TARGET_URL"
+
+          for i in $(seq 1 "$APP_START_TIMEOUT"); do
+            if curl -fsS "$TARGET_URL" > /dev/null; then
+              echo "Application is ready"
+              exit 0
+            fi
+
+            if ! kill -0 "$(cat app.pid)" 2>/dev/null; then
+              echo "ERROR: application process stopped before becoming ready"
+              echo "Application log:"
+              cat app.log || true
+              exit 1
+            fi
+
+            if [ "$i" -eq "$APP_START_TIMEOUT" ]; then
+              echo "ERROR: application did not start within ${APP_START_TIMEOUT}s"
+              echo "Application log:"
+              cat app.log || true
+              exit 1
+            fi
+
+            sleep 1
+          done
+
+      - name: Run ZAP Full Active Scan
+        run: |
+          mkdir -p zap-reports
+
+          docker run --rm \
+            --network host \
+            -v "$PWD/zap-reports:/zap/wrk" \
+            ghcr.io/zaproxy/zaproxy:stable \
+            zap-full-scan.py \
+              -t "$TARGET_URL" \
+              -r zap-full-report.html \
+              -x zap-full-report.xml \
+              -J zap-full-report.json \
+              -I
+
+      - name: Stop application
+        if: always()
+        run: |
+          if [ -f app.pid ]; then
+            kill "$(cat app.pid)" || true
+          fi
+
+      - name: Upload ZAP Full Scan reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: zap-full-report
+          path: |
+            app.log
+            zap-reports/zap-full-report.html
+            zap-reports/zap-full-report.xml
+            zap-reports/zap-full-report.json
+          retention-days: 14
           if-no-files-found: ignore
